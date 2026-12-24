@@ -5,6 +5,7 @@ All notable changes to DevTrack are documented here.
 ## [Unreleased]
 
 ### Fixed
+- `scripts/devtrack-fleet-push.sh` could hang for hours at full CPU: sqlite3's `.backup` restarts every time another connection writes, and DevTrack writes constantly. The snapshot now uses `VACUUM INTO` (one read transaction), is capped by `DEVTRACK_SNAPSHOT_TIMEOUT` (600 s), cleans up the `-journal` sibling, and `mktemp` works on Linux too
 - `devtrack week` showed `?` for all dates — field name was `date` but API returns `local_date`
 
 ### Added
