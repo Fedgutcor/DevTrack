@@ -50,24 +50,60 @@ ssh -o ConnectTimeout=8 -o BatchMode=yes "$REMOTE_HOST" "mkdir -p $REMOTE_DIR" >
 # copia, el checksum del final no coincide con el del principio y la
 # transferencia se descarta entera. Con 121MB de DB eso son minutos de red
 # tirados cada 30 min, y el destino quedándose con el snapshot viejo.
-# `.backup` de sqlite3 produce una copia coherente (respeta el WAL, mismo
-# criterio que ya se usa para los .db del backlog) y, al ser un archivo
-# estático, rsync sí puede verificarla.
-SNAPSHOT="$(mktemp -t devtrack-snapshot)" || exit 74  # EX_IOERR
-trap 'rm -f "$SNAPSHOT" "$SNAPSHOT-wal" "$SNAPSHOT-shm"' EXIT
+# Un snapshot de sqlite3 produce una copia coherente (respeta el WAL) y, al
+# ser un archivo estático, rsync sí puede verificarla.
+SNAPSHOT="$(mktemp "${TMPDIR:-/tmp}/devtrack-snapshot.XXXXXX")" || exit 74  # EX_IOERR
+SQ_PID=""
+# `-journal` también (2026-12-20): un snapshot cortado a mitad dejó un
+# `devtrack-snapshot.*-journal` en $TMPDIR que este trap no borraba. Y si launchd
+# mata el script, el sqlite3 hijo no debe quedar huérfano copiando.
+trap '[ -n "$SQ_PID" ] && kill "$SQ_PID" 2>/dev/null; rm -f "$SNAPSHOT" "$SNAPSHOT-wal" "$SNAPSHOT-shm" "$SNAPSHOT-journal"' EXIT
 
-# `.timeout` NO es opcional (2026-08-10): sin el busy timeout, `.backup` falla con
-# "Error: database is locked" en cuanto DevTrack esté escribiendo — que es SIEMPRE, porque
-# el daemon escribe de forma continua sobre estos 138MB. El timer corrió durante días
-# devolviendo `sqlite3 .backup falló` y dejando un snapshot de CERO bytes, mientras
-# `launchctl list` mostraba exit 0 y nadie miraba /tmp/devtrack-fleet-sync.err.
+# `.timeout` NO es opcional (2026-08-10): sin el busy timeout, el snapshot falla con
+# "Error: database is locked" en cuanto DevTrack esté escribiendo — que es SIEMPRE.
+# El timer corrió durante días dejando un snapshot de CERO bytes con exit 0. El CLI no
+# hereda el busy timeout de ningún driver: hay que pedírselo.
 #
-# El comentario de arriba decía "mismo criterio que ya se usa para los .db del backlog", y
-# ahí estaba la trampa: el del backlog lo hace con `Connection.backup()` de Python, que
-# aplica el busy timeout del driver. El CLI no hereda nada — hay que pedírselo.
-if ! sqlite3 -cmd ".timeout 30000" "$DEVTRACK_DB" ".backup '$SNAPSHOT'" 2>>"$LOG_FILE"; then
-  echo "$(date -Iseconds) ERROR: no se pudo generar el snapshot consistente" >> "$LOG_FILE"
-  echo "devtrack-fleet-push: sqlite3 .backup falló" >&2
+# `VACUUM INTO` y NO `.backup` (2026-12-20, backlog 6a2a1a09): el `.backup` del CLI
+# copia de a 100 páginas, y la API de backup online REINICIA la copia cada vez que
+# otra conexión escribe la base. DevTrack escribe sin parar, así que con ~500 MB la
+# copia no terminaba nunca: la Mac quedó HORAS con sqlite3 al 45-99 % de CPU, y como
+# launchd no dispara una corrida nueva mientras otra vive, el destino dejó de recibir
+# snapshots. Reproducido 2026-12-23 (195 MB en WAL, un escritor cada 5 ms): `.backup`
+# sin terminar a los 60 s, `VACUUM INTO` en <1 s con integrity_check ok. Sin escritor
+# `.backup` tardaba 0 s — por eso las corridas viejas "andaban". `VACUUM INTO` es UNA
+# transacción de lectura: en WAL no bloquea al escritor ni se reinicia, y además sale
+# compactada y en modo rollback, sin -wal que viaje aparte. Lo fija
+# tests/test_fleet_push.py.
+#
+# Y con tope (DEVTRACK_SNAPSHOT_TIMEOUT, 600 s por defecto): pase lo que pase, un
+# snapshot no vuelve a ocupar la máquina por horas. macOS no trae `timeout(1)`, de ahí
+# el vigilante en bash: sondea cada segundo, así que no deja procesos colgando.
+SNAPSHOT_TIMEOUT="${DEVTRACK_SNAPSHOT_TIMEOUT:-600}"
+sqlite3 -cmd ".timeout 30000" "$DEVTRACK_DB" "VACUUM INTO '$SNAPSHOT'" 2>>"$LOG_FILE" &
+SQ_PID=$!
+(
+  i=0
+  while [ "$i" -lt "$SNAPSHOT_TIMEOUT" ]; do
+    sleep 1
+    kill -0 "$SQ_PID" 2>/dev/null || exit 0
+    i=$((i + 1))
+  done
+  kill -TERM "$SQ_PID" 2>/dev/null
+) &
+WD_PID=$!
+wait "$SQ_PID"
+SQ_RC=$?
+SQ_PID=""
+kill "$WD_PID" 2>/dev/null
+wait "$WD_PID" 2>/dev/null
+
+if [ "$SQ_RC" -ne 0 ]; then
+  if [ "$SQ_RC" -eq 143 ]; then
+    echo "$(date -Iseconds) ERROR: el snapshot superó el tope de ${SNAPSHOT_TIMEOUT}s y se cortó" >> "$LOG_FILE"
+  fi
+  echo "$(date -Iseconds) ERROR: no se pudo generar el snapshot consistente (sqlite3 rc=$SQ_RC)" >> "$LOG_FILE"
+  echo "devtrack-fleet-push: el snapshot con sqlite3 falló (rc=$SQ_RC)" >&2
   exit 74  # EX_IOERR: problema local, no transitorio de red
 fi
 
