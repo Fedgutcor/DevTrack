@@ -4,7 +4,7 @@ Por qué existe (backlog 6a2a1a09, 2026-12-20 y 2026-12-21): en la Mac el push q
 horas con `sqlite3 .backup` al 45-99 % de CPU y sin enviar nada. El `.backup` del
 CLI copia de a 100 páginas y la API de backup online REINICIA la copia cada vez que
 otra conexión escribe la base; DevTrack escribe siempre, así que con ~500 MB la
-copia no termina nunca (livelock). Reproducido el 2026-12-23 en x1pro: 195 MB en
+copia no termina nunca (livelock). Reproducido el 2026-12-23 en Linux: 195 MB en
 WAL con un escritor cada 5 ms → `.backup` sin terminar a los 60 s; `VACUUM INTO`
 en menos de 1 s con `integrity_check` = ok. Sin escritor, `.backup` tardaba 0 s:
 por eso las corridas viejas terminaban en segundos y el defecto no se veía.
