@@ -105,7 +105,8 @@ def test_snapshot_colgado_se_corta_con_tope(tmp_path):
     # deja un -journal al lado del snapshot como el que quedó en la Mac el 2026-12-20.
     falso = Path(env["PATH"].split(":")[0]) / "sqlite3"
     falso.write_text(
-        '#!/bin/sh\nfor f in "$TMPDIR"/devtrack-snapshot.*; do : > "$f-journal"; done\n'
+        '#!/bin/sh\nfor d in "$TMPDIR"/devtrack-snapshot.*; do\n'
+        '  : > "$d/devtrack.sqlite3-journal"\ndone\n'
         "exec sleep 300\n"
     )
     falso.chmod(0o755)
@@ -119,4 +120,38 @@ def test_snapshot_colgado_se_corta_con_tope(tmp_path):
     assert dur < 15, f"el tope no cortó: {dur:.1f} s"
     log = (Path(env["HOME"]) / ".local/share/devtrack/fleet-sync.log").read_text()
     assert "tope" in log
+    assert list(Path(env["TMPDIR"]).iterdir()) == []
+
+
+def test_snapshot_sale_a_una_ruta_que_todavia_no_existe(tmp_path):
+    """`VACUUM INTO` exige, según la versión de sqlite3, que el archivo de salida no exista.
+
+    El sqlite3 que trae macOS (3.43.2) lo rechaza aunque esté vacío: «output file already
+    exists». El de Linux acepta un archivo vacío, y por eso ni la reproducción ni el CI lo
+    vieron: el 2026-12-26 el push quedó saliendo con 74 en la única máquina donde corre,
+    porque `mktemp` deja el archivo creado. Este sqlite3 de mentira se porta como el
+    estricto en cualquier máquina y, si la ruta está libre, le pasa la orden al de verdad.
+    """
+    env, db, recibido = _entorno(tmp_path)
+    _base(db, 50)
+    real = shutil.which("sqlite3")
+    estricto = Path(env["PATH"].split(":")[0]) / "sqlite3"
+    estricto.write_text(
+        f"#!{sys.executable}\n"
+        "import os, re, sys\n"
+        "m = re.match(r\"VACUUM INTO '(.*)'$\", sys.argv[-1])\n"
+        "if m and os.path.exists(m.group(1)):\n"
+        "    sys.stderr.write('Error: stepping, output file already exists\\n')\n"
+        "    sys.exit(1)\n"
+        f"os.execv({real!r}, ['sqlite3', *sys.argv[1:]])\n"
+    )
+    estricto.chmod(0o755)
+    r = subprocess.run(
+        ["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=45
+    )
+    assert r.returncode == 0, r.stderr
+    c = sqlite3.connect(f"file:{recibido}?mode=ro", uri=True)
+    assert c.execute("pragma integrity_check").fetchone()[0] == "ok"
+    assert c.execute("select count(*) from e").fetchone()[0] == 50
+    c.close()
     assert list(Path(env["TMPDIR"]).iterdir()) == []
