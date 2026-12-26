@@ -52,12 +52,18 @@ ssh -o ConnectTimeout=8 -o BatchMode=yes "$REMOTE_HOST" "mkdir -p $REMOTE_DIR" >
 # tirados cada 30 min, y el destino quedándose con el snapshot viejo.
 # Un snapshot de sqlite3 produce una copia coherente (respeta el WAL) y, al
 # ser un archivo estático, rsync sí puede verificarla.
-SNAPSHOT="$(mktemp "${TMPDIR:-/tmp}/devtrack-snapshot.XXXXXX")" || exit 74  # EX_IOERR
+# El snapshot va DENTRO de una carpeta temporal propia, a una ruta que todavía no
+# existe (2026-12-26): `mktemp` de archivo lo deja creado, y el sqlite3 de macOS
+# (3.43.2) rechaza `VACUUM INTO` sobre un archivo que ya existe aunque esté vacío
+# ("output file already exists"). El de Linux lo acepta: por eso pasó la
+# reproducción y pasó el CI, y el push salió con 74 en la máquina donde corre.
+SNAPDIR="$(mktemp -d "${TMPDIR:-/tmp}/devtrack-snapshot.XXXXXX")" || exit 74  # EX_IOERR
+SNAPSHOT="$SNAPDIR/devtrack.sqlite3"
 SQ_PID=""
-# `-journal` también (2026-12-20): un snapshot cortado a mitad dejó un
-# `devtrack-snapshot.*-journal` en $TMPDIR que este trap no borraba. Y si launchd
-# mata el script, el sqlite3 hijo no debe quedar huérfano copiando.
-trap '[ -n "$SQ_PID" ] && kill "$SQ_PID" 2>/dev/null; rm -f "$SNAPSHOT" "$SNAPSHOT-wal" "$SNAPSHOT-shm" "$SNAPSHOT-journal"' EXIT
+# Al salir se va la carpeta entera, con lo que sqlite3 haya dejado al lado del
+# snapshot (2026-12-20: un snapshot cortado a mitad dejó su `-journal` en $TMPDIR).
+# Y si launchd mata el script, el sqlite3 hijo no debe quedar huérfano copiando.
+trap '[ -n "$SQ_PID" ] && kill "$SQ_PID" 2>/dev/null; rm -rf -- "$SNAPDIR"' EXIT
 
 # `.timeout` NO es opcional (2026-08-10): sin el busy timeout, el snapshot falla con
 # "Error: database is locked" en cuanto DevTrack esté escribiendo — que es SIEMPRE.
