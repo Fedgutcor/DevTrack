@@ -9,6 +9,12 @@ comportamiento correcto del producto. Pero el `tmp_path` de pytest vive en
 los mismos tests pasaban en una plataforma y fallaban en la otra, y el CI
 llevaba en rojo desde el 2026-09-04 por esto. El defecto estaba en el arnes,
 no en el watcher.
+
+Por eso el espacio vive dentro del repo. Y como el repo suele estar dentro de
+una raiz vigilada, el servicio en marcha veia estos archivos y los contaba
+como trabajo real de quien corria la suite. Ahora la carpeta esta en
+`IGNORED_DIRS` (el servicio la descarta) y el fixture la habilita solo para
+la prueba que la pide, en este proceso.
 """
 import shutil
 import tempfile
@@ -16,17 +22,28 @@ from pathlib import Path
 
 import pytest
 
+from devtrack import fswatcher
 from devtrack.fswatcher import _is_ignored
 
 
 @pytest.fixture
-def espacio_trabajo(tmp_path_factory):
-    """Directorio temporal sin segmentos que el watcher ignore."""
-    base = Path(__file__).resolve().parent.parent / ".espacio-tests"
+def espacio_trabajo(monkeypatch):
+    """Directorio temporal que el watcher BAJO PRUEBA si ve.
+
+    `monkeypatch` devuelve la lista a su valor al terminar la prueba: lo que
+    se habilita aca no queda habilitado para el resto del proceso."""
+    base = Path(__file__).resolve().parent.parent / fswatcher.TEST_WORKSPACE_DIR
     base.mkdir(exist_ok=True)
     d = Path(tempfile.mkdtemp(prefix="ws-", dir=base))
-    assert not _is_ignored(d / "x.py"), (
-        f"el propio espacio de trabajo cae en IGNORED_DIRS: {d}"
-    )
-    yield d
-    shutil.rmtree(d, ignore_errors=True)
+    try:
+        monkeypatch.setattr(
+            fswatcher, "IGNORED_DIRS", fswatcher.IGNORED_DIRS - {fswatcher.TEST_WORKSPACE_DIR}
+        )
+        assert not _is_ignored(d / "x.py"), (
+            f"el propio espacio de trabajo cae en IGNORED_DIRS: {d}"
+        )
+        yield d
+    finally:
+        # Tambien si la comprobacion de arriba falla: antes cada fallo dejaba
+        # su carpeta vacia en el repo.
+        shutil.rmtree(d, ignore_errors=True)

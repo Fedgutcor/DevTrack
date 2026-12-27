@@ -25,11 +25,20 @@ from watchdog.observers import Observer
 
 logger = logging.getLogger("devtrack.fswatch")
 
+#: Carpeta donde la suite de pruebas de devtrack escribe sus archivos de trabajo
+#: (ver `tests/conftest.py`). El servicio la descarta: con el repo dentro de
+#: una raíz vigilada registraba esos archivos como trabajo real: en un día de
+#: trabajo sobre el propio devtrack, 321.414 de las 524.400 líneas «escritas»
+#: eran de la suite. Se descarta en vez de clasificarse como telemetría porque
+#: no es salida del trabajo de nadie: es el andamio de una herramienta, como
+#: `.pytest_cache`.
+TEST_WORKSPACE_DIR = ".espacio-tests"
+
 IGNORED_DIRS = {
     ".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build",
     "target", ".next", ".nuxt", "coverage", ".pytest_cache", ".mypy_cache",
     ".ruff_cache", "site-packages", ".cache", ".idea", ".vscode", "vendor",
-    ".turbo", ".parcel-cache", ".pnpm-store", "tmp",
+    ".turbo", ".parcel-cache", ".pnpm-store", "tmp", TEST_WORKSPACE_DIR,
 }
 
 TELEMETRY_DIRS = {"data", "logs", "log", "out", "builds", "temp"}
