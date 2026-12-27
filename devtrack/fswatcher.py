@@ -16,6 +16,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -319,9 +320,17 @@ class _Handler(FileSystemEventHandler):
 
     def _emit(self, path_str, language, event_type, added, deleted, snap, approx):
         self._registrado(path_str)
+        # La hora es la del CAMBIO. Guardar es tarea de otro, que vacía esta
+        # cola de a un evento: con la cola atrasada, poner la hora al guardar
+        # corre el evento minutos, y de día si la espera cruza la medianoche.
+        # Hora local sin zona, la misma que pone `_record_event` cuando un
+        # evento le llega sin ella.
+        ahora = datetime.now()
         self._queue.put({
             "event_type": event_type,
-            "timestamp": None,
+            "timestamp": ahora.isoformat(),
+            "local_date": ahora.strftime("%Y-%m-%d"),
+            "local_hour": ahora.hour,
             "file_path": path_str,
             "language": language,
             "details": {
