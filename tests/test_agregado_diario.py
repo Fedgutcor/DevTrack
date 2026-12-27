@@ -9,8 +9,9 @@ base, no con el trabajo — la firma del daemon a 52-81 % de CPU sostenido.
 
 Estos tests fijan dos cosas:
   1. el plan de cada consulta del agregado BUSCA por índice, no recorre;
-  2. el resultado es el mismo que daba la consulta vieja (que no se cambió
-     la semántica para ganar velocidad).
+  2. el resultado es el de su definición, escrita aquí de otra forma: todo lo
+     que no es telemetría cuenta, también las filas sin lenguaje (ver
+     `test_lenguaje_desconocido.py`), y un comando sin ruta no es un archivo.
 """
 import sqlite3
 
@@ -22,15 +23,19 @@ import devtrack.main as main_module
 
 FECHA = "2026-12-26"
 
-#: Las consultas tal como estaban antes del arreglo: la verdad semántica.
-_CONSULTAS_VIEJAS = {
+#: La definición del agregado, escrita sin apoyarse en las consultas del
+#: producto: recorre las tablas (aquí no importa la velocidad) y dice el caso
+#: del nulo con todas las letras.
+_DEFINICION = {
     "total_sessions": ("SELECT COUNT(*) FROM sessions WHERE DATE(start_time) = ?", 1),
     "total_files_changed": (
         "SELECT COUNT(DISTINCT file_path) FROM file_events "
-        "WHERE local_date = ? AND language != 'Telemetry'", 1),
+        "WHERE local_date = ? AND file_path != '' "
+        "AND (language IS NULL OR language != 'Telemetry')", 1),
     "lineas": (
         "SELECT COALESCE(SUM(lines_added),0), COALESCE(SUM(lines_deleted),0) "
-        "FROM loc_deltas WHERE local_date = ? AND language != 'Telemetry'", 1),
+        "FROM loc_deltas WHERE local_date = ? "
+        "AND (language IS NULL OR language != 'Telemetry')", 1),
     "total_ai_requests": ("SELECT COUNT(*) FROM ai_usage WHERE DATE(timestamp) = ?", 1),
 }
 
@@ -101,7 +106,7 @@ async def test_ninguna_consulta_del_agregado_recorre_su_tabla(base):
     conn.close()
 
 
-async def test_el_agregado_da_lo_mismo_que_la_consulta_vieja(base):
+async def test_el_agregado_da_lo_que_dice_su_definicion(base):
     await db_module.init_db()
     _sembrar(base)
     import aiosqlite
@@ -116,16 +121,18 @@ async def test_el_agregado_da_lo_mismo_que_la_consulta_vieja(base):
         " total_lines_deleted, total_ai_requests FROM daily_aggregates WHERE date=?",
         (FECHA,),
     ).fetchone()
-    viejo = {k: conn.execute(sql, (FECHA,)).fetchone() for k, (sql, _) in _CONSULTAS_VIEJAS.items()}
+    definido = {k: conn.execute(sql, (FECHA,)).fetchone() for k, (sql, _) in _DEFINICION.items()}
     conn.close()
 
     esperado = (
-        viejo["total_sessions"][0],
-        viejo["total_files_changed"][0],
-        viejo["lineas"][0],
-        viejo["lineas"][1],
-        viejo["total_ai_requests"][0],
+        definido["total_sessions"][0],
+        definido["total_files_changed"][0],
+        definido["lineas"][0],
+        definido["lineas"][1],
+        definido["total_ai_requests"][0],
     )
     assert fila == esperado
-    # Control de que la siembra discrimina: hay datos de otros días y nulos.
-    assert esperado[0] == 4  # 3 con 'T' + 1 con espacio
+    # Control de que la siembra discrimina: hay datos de otros días, una fila
+    # de telemetría (12 líneas, 2 borradas) y una sin lenguaje (13 y 3).
+    # 4 sesiones (3 con 'T' + 1 con espacio); 2 archivos; 10+11+13+14 líneas.
+    assert esperado == (4, 2, 48, 8, 3)

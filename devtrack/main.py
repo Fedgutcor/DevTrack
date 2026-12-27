@@ -31,6 +31,13 @@ def _local_date_str() -> str:
     return _local_now().strftime("%Y-%m-%d")
 
 
+#: Trabajo es todo lo que no es telemetría. Va con `IS NOT` y no con `!=`:
+#: un archivo cuya extensión no está en EXT_MAP se guarda con lenguaje nulo, y
+#: para SQL un nulo no es "distinto de" nada, así que `!=` lo dejaba fuera de
+#: los totales junto con la telemetría.
+ES_TRABAJO = "language IS NOT 'Telemetry'"
+
+
 def _consultas_agregado(target_date: str) -> list[tuple[str, tuple]]:
     """Las consultas del agregado diario, en el orden en que se usan.
 
@@ -39,10 +46,11 @@ def _consultas_agregado(target_date: str) -> list[tuple[str, tuple]]:
     ejecutan en cada evento registrado."""
     return [
         ("SELECT COUNT(*) FROM sessions WHERE DATE(start_time) = ?", (target_date,)),
+        # `file_path != ''`: un comando llega sin ruta y no es un archivo cambiado.
         ("SELECT COUNT(DISTINCT file_path) FROM file_events "
-         "WHERE local_date = ? AND language != 'Telemetry'", (target_date,)),
+         f"WHERE local_date = ? AND {ES_TRABAJO} AND file_path != ''", (target_date,)),
         ("SELECT COALESCE(SUM(lines_added),0), COALESCE(SUM(lines_deleted),0) "
-         "FROM loc_deltas WHERE local_date = ? AND language != 'Telemetry'", (target_date,)),
+         f"FROM loc_deltas WHERE local_date = ? AND {ES_TRABAJO}", (target_date,)),
         ("SELECT COUNT(*) FROM ai_usage WHERE DATE(timestamp) = ?", (target_date,)),
     ]
 
@@ -448,10 +456,10 @@ async def _get_day_report(target_date: str) -> dict:
         cur = await conn.execute("SELECT COUNT(DISTINCT session_id) as c FROM file_events WHERE local_date=?", (target_date,))
         sessions = (await cur.fetchone())["c"]
 
-        cur = await conn.execute("SELECT COUNT(DISTINCT file_path) as c FROM file_events WHERE local_date=? AND event_type IN ('edit','write') AND file_path != '' AND language != 'Telemetry'", (target_date,))
+        cur = await conn.execute(f"SELECT COUNT(DISTINCT file_path) as c FROM file_events WHERE local_date=? AND event_type IN ('edit','write') AND file_path != '' AND {ES_TRABAJO}", (target_date,))
         files = (await cur.fetchone())["c"]
 
-        cur = await conn.execute("SELECT COALESCE(SUM(lines_added),0) as a, COALESCE(SUM(lines_deleted),0) as d FROM loc_deltas WHERE local_date=? AND language != 'Telemetry'", (target_date,))
+        cur = await conn.execute(f"SELECT COALESCE(SUM(lines_added),0) as a, COALESCE(SUM(lines_deleted),0) as d FROM loc_deltas WHERE local_date=? AND {ES_TRABAJO}", (target_date,))
         row = await cur.fetchone()
         added, deleted = row["a"], row["d"]
 
@@ -466,13 +474,13 @@ async def _get_day_report(target_date: str) -> dict:
         commands = (await cur.fetchone())["c"]
 
         cur = await conn.execute(
-            "SELECT file_path, COUNT(*) as edits FROM file_events WHERE local_date=? AND event_type IN ('edit','write') AND file_path != '' AND language != 'Telemetry' GROUP BY file_path ORDER BY edits DESC LIMIT 5",
+            f"SELECT file_path, COUNT(*) as edits FROM file_events WHERE local_date=? AND event_type IN ('edit','write') AND file_path != '' AND {ES_TRABAJO} GROUP BY file_path ORDER BY edits DESC LIMIT 5",
             (target_date,),
         )
         top_files = [{"file": r["file_path"], "edits": r["edits"]} async for r in cur]
 
         cur = await conn.execute(
-            "SELECT project, SUM(lines_added) as loc FROM loc_deltas WHERE local_date=? AND project IS NOT NULL AND language != 'Telemetry' GROUP BY project ORDER BY loc DESC LIMIT 6",
+            f"SELECT project, SUM(lines_added) as loc FROM loc_deltas WHERE local_date=? AND project IS NOT NULL AND {ES_TRABAJO} GROUP BY project ORDER BY loc DESC LIMIT 6",
             (target_date,),
         )
         projects = [{"project": r["project"], "lines": r["loc"]} async for r in cur]
@@ -795,10 +803,16 @@ async def export_hourly(date_from: str | None = None, date_to: str | None = None
 
 @app.post("/aggregate")
 async def run_aggregate():
-    """Recalcula daily_aggregates para todos los días con actividad registrada."""
+    """Recalcula daily_aggregates de cada día que tiene un agregado guardado, eventos o líneas.
+
+    No basta con los días de `loc_deltas`: un día con eventos y sin líneas, o
+    uno cuyas filas se reclasificaron después, conservaría el agregado viejo."""
     async with aiosqlite.connect(db.DB_PATH) as conn:
         cur = await conn.execute(
-            "SELECT DISTINCT local_date FROM loc_deltas WHERE local_date IS NOT NULL ORDER BY local_date"
+            "SELECT date FROM daily_aggregates "
+            "UNION SELECT local_date FROM file_events WHERE local_date IS NOT NULL "
+            "UNION SELECT local_date FROM loc_deltas WHERE local_date IS NOT NULL "
+            "ORDER BY 1"
         )
         dates = [r[0] async for r in cur]
         for d in dates:
