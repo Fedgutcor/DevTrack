@@ -31,28 +31,28 @@ def _local_date_str() -> str:
     return _local_now().strftime("%Y-%m-%d")
 
 
+def _consultas_agregado(target_date: str) -> list[tuple[str, tuple]]:
+    """Las consultas del agregado diario, en el orden en que se usan.
+
+    Separadas para que el test pueda verificar su plan: cada una tiene que
+    BUSCAR por un índice de `db.INDICES`, nunca recorrer la tabla, porque se
+    ejecutan en cada evento registrado."""
+    return [
+        ("SELECT COUNT(*) FROM sessions WHERE DATE(start_time) = ?", (target_date,)),
+        ("SELECT COUNT(DISTINCT file_path) FROM file_events "
+         "WHERE local_date = ? AND language != 'Telemetry'", (target_date,)),
+        ("SELECT COALESCE(SUM(lines_added),0), COALESCE(SUM(lines_deleted),0) "
+         "FROM loc_deltas WHERE local_date = ? AND language != 'Telemetry'", (target_date,)),
+        ("SELECT COUNT(*) FROM ai_usage WHERE DATE(timestamp) = ?", (target_date,)),
+    ]
+
+
 async def _upsert_daily_aggregate(conn: aiosqlite.Connection, target_date: str) -> None:
-    cur = await conn.execute(
-        "SELECT COUNT(*) FROM sessions WHERE DATE(start_time) = ?", (target_date,)
-    )
-    total_sessions = (await cur.fetchone())[0]
-
-    cur = await conn.execute(
-        "SELECT COUNT(DISTINCT file_path) FROM file_events WHERE local_date = ? AND language != 'Telemetry'", (target_date,)
-    )
-    total_files = (await cur.fetchone())[0]
-
-    cur = await conn.execute(
-        "SELECT COALESCE(SUM(lines_added),0), COALESCE(SUM(lines_deleted),0) "
-        "FROM loc_deltas WHERE local_date = ? AND language != 'Telemetry'", (target_date,)
-    )
-    row = await cur.fetchone()
-    total_added, total_deleted = row[0], row[1]
-
-    cur = await conn.execute(
-        "SELECT COUNT(*) FROM ai_usage WHERE DATE(timestamp) = ?", (target_date,)
-    )
-    total_ai = (await cur.fetchone())[0]
+    filas = []
+    for sql, params in _consultas_agregado(target_date):
+        cur = await conn.execute(sql, params)
+        filas.append(await cur.fetchone())
+    (total_sessions,), (total_files,), (total_added, total_deleted), (total_ai,) = filas
 
     await conn.execute(
         """INSERT INTO daily_aggregates
