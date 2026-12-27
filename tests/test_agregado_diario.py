@@ -1,0 +1,127 @@
+"""El agregado diario se recalcula en CADA evento: no puede recorrer la historia.
+
+`_record_event` llama a `_upsert_daily_aggregate` después de cada inserción
+(watcher y hooks). Sin índices sobre `local_date`/`start_time` cada consulta
+era un SCAN de la tabla entera: medido el 2026-12-26 sobre la copia real de la
+base de la Mac (986.570 file_events, 731.313 loc_deltas, 116.032 sessions),
+200 ms por evento, con ~26.000 eventos ese día. Es carga que crece con la
+base, no con el trabajo — la firma del daemon a 52-81 % de CPU sostenido.
+
+Estos tests fijan dos cosas:
+  1. el plan de cada consulta del agregado BUSCA por índice, no recorre;
+  2. el resultado es el mismo que daba la consulta vieja (que no se cambió
+     la semántica para ganar velocidad).
+"""
+import sqlite3
+
+import pytest
+from unittest.mock import patch
+
+import devtrack.db as db_module
+import devtrack.main as main_module
+
+FECHA = "2026-12-26"
+
+#: Las consultas tal como estaban antes del arreglo: la verdad semántica.
+_CONSULTAS_VIEJAS = {
+    "total_sessions": ("SELECT COUNT(*) FROM sessions WHERE DATE(start_time) = ?", 1),
+    "total_files_changed": (
+        "SELECT COUNT(DISTINCT file_path) FROM file_events "
+        "WHERE local_date = ? AND language != 'Telemetry'", 1),
+    "lineas": (
+        "SELECT COALESCE(SUM(lines_added),0), COALESCE(SUM(lines_deleted),0) "
+        "FROM loc_deltas WHERE local_date = ? AND language != 'Telemetry'", 1),
+    "total_ai_requests": ("SELECT COUNT(*) FROM ai_usage WHERE DATE(timestamp) = ?", 1),
+}
+
+
+@pytest.fixture
+def base(tmp_path):
+    db_path = tmp_path / "agg.sqlite3"
+    with patch.object(db_module, "DB_PATH", db_path), \
+            patch.object(main_module.db, "DB_PATH", db_path):
+        yield db_path
+
+
+def _sembrar(db_path):
+    conn = sqlite3.connect(str(db_path))
+    for fecha in ("2026-12-25", FECHA, "2026-12-27"):
+        for hora in ("00:00:00", "12:30:00.123456", "23:59:59.999999"):
+            conn.execute(
+                "INSERT INTO sessions (start_time, host) VALUES (?, 'h')",
+                (f"{fecha}T{hora}",),
+            )
+            conn.execute(
+                "INSERT INTO ai_usage (timestamp, model) VALUES (?, 'm')",
+                (f"{fecha}T{hora}",),
+            )
+        for i, lang in enumerate(["Python", "Python", "Telemetry", None, "JSON"]):
+            conn.execute(
+                "INSERT INTO file_events (session_id, timestamp, event_type, file_path,"
+                " local_date, language) VALUES (1, ?, 'edit', ?, ?, ?)",
+                (f"{fecha}T10:00:00", f"/p/f{i % 3}.x", fecha, lang),
+            )
+            conn.execute(
+                "INSERT INTO loc_deltas (session_id, timestamp, file_path, lines_added,"
+                " lines_deleted, local_date, language) VALUES (1, ?, ?, ?, ?, ?, ?)",
+                (f"{fecha}T10:00:00", f"/p/f{i}.x", 10 + i, i, fecha, lang),
+            )
+    # Sesión con separador espacio: DATE() la acepta igual que la 'T'.
+    conn.execute("INSERT INTO sessions (start_time, host) VALUES (?, 'h')", (f"{FECHA} 08:00:00",))
+    conn.commit()
+    conn.close()
+
+
+def _plan(conn, sql, params):
+    return " | ".join(r[-1] for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params))
+
+
+async def test_init_db_crea_los_indices_del_agregado(base):
+    await db_module.init_db()
+    conn = sqlite3.connect(str(base))
+    indices = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    conn.close()
+    for nombre in db_module.INDICES:
+        assert nombre in indices, f"falta el índice {nombre}"
+
+
+async def test_ninguna_consulta_del_agregado_recorre_su_tabla(base):
+    await db_module.init_db()
+    _sembrar(base)
+    conn = sqlite3.connect(str(base))
+    conn.execute("ANALYZE")
+    for sql, params in main_module._consultas_agregado(FECHA):
+        plan = _plan(conn, sql, params)
+        # "SCAN tabla" sin índice = recorrer la historia completa en cada evento.
+        assert "USING" in plan and "INDEX" in plan, f"recorre la tabla: {sql}\n  plan: {plan}"
+    conn.close()
+
+
+async def test_el_agregado_da_lo_mismo_que_la_consulta_vieja(base):
+    await db_module.init_db()
+    _sembrar(base)
+    import aiosqlite
+
+    async with aiosqlite.connect(base) as conn:
+        await main_module._upsert_daily_aggregate(conn, FECHA)
+        await conn.commit()
+
+    conn = sqlite3.connect(str(base))
+    fila = conn.execute(
+        "SELECT total_sessions, total_files_changed, total_lines_added,"
+        " total_lines_deleted, total_ai_requests FROM daily_aggregates WHERE date=?",
+        (FECHA,),
+    ).fetchone()
+    viejo = {k: conn.execute(sql, (FECHA,)).fetchone() for k, (sql, _) in _CONSULTAS_VIEJAS.items()}
+    conn.close()
+
+    esperado = (
+        viejo["total_sessions"][0],
+        viejo["total_files_changed"][0],
+        viejo["lineas"][0],
+        viejo["lineas"][1],
+        viejo["total_ai_requests"][0],
+    )
+    assert fila == esperado
+    # Control de que la siembra discrimina: hay datos de otros días y nulos.
+    assert esperado[0] == 4  # 3 con 'T' + 1 con espacio

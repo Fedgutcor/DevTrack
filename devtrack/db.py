@@ -109,6 +109,33 @@ SCHEMA = [
 ]
 
 
+#: Índices que sostienen el agregado diario. `_upsert_daily_aggregate` corre en
+#: CADA evento (watcher y hooks); sin estos índices cada una de sus consultas
+#: recorría la tabla entera. Medido el 2026-12-26 sobre la copia real de la
+#: base de la Mac (986.570 file_events, 731.313 loc_deltas, 116.032 sessions):
+#: 200 ms de CPU por evento y ~26.000 eventos ese día — el daemon a 52-81 % de
+#: un núcleo. El costo crecía con la HISTORIA, no con el trabajo del día.
+#:
+#: `file_events` y `loc_deltas` llevan índices CUBRIENTES (todas las columnas
+#: que la consulta lee), así la consulta no toca la tabla. `sessions` y
+#: `ai_usage` se indexan por la EXPRESIÓN `DATE(...)` que ya usa la consulta:
+#: cambiarla a un rango sobre el texto ahorraba lo mismo pero alteraba la
+#: semántica con timestamps que traen zona horaria (DATE() los pasa a UTC).
+#: Se crean después de `_migrate_columns`: varios usan columnas migradas.
+INDICES = {
+    "idx_file_events_agregado": "file_events(local_date, language, file_path)",
+    "idx_loc_deltas_agregado": "loc_deltas(local_date, language, lines_added, lines_deleted)",
+    "idx_sessions_fecha": "sessions(DATE(start_time))",
+    "idx_ai_usage_fecha": "ai_usage(DATE(timestamp))",
+}
+
+
+async def _crear_indices(db: aiosqlite.Connection) -> None:
+    for nombre, destino in INDICES.items():
+        await db.execute(f"CREATE INDEX IF NOT EXISTS {nombre} ON {destino}")
+    await db.commit()
+
+
 async def _migrate_columns(db: aiosqlite.Connection) -> None:
     """Agrega columnas nuevas a DBs pre-existentes (no destructivo).
 
@@ -145,6 +172,7 @@ async def init_db():
             await db.execute(sql)
         await db.commit()
         await _migrate_columns(db)
+        await _crear_indices(db)
     logger.info(f"DB initialized at {DB_PATH}")
 
 
