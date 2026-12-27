@@ -7,6 +7,7 @@ All notable changes to DevTrack are documented here.
 ### Fixed
 - `scripts/devtrack-fleet-push.sh` could hang for hours at full CPU: sqlite3's `.backup` restarts every time another connection writes, and DevTrack writes constantly. The snapshot now uses `VACUUM INTO` (one read transaction), is capped by `DEVTRACK_SNAPSHOT_TIMEOUT` (600 s), cleans up the `-journal` sibling, and `mktemp` works on Linux too
 - `scripts/devtrack-fleet-push.sh` failed on macOS with `output file already exists`: the system sqlite3 (3.43.2) rejects `VACUUM INTO` over a file that already exists, even an empty one, and `mktemp` creates it. The snapshot now goes to a path that does not exist yet, inside its own temporary directory.
+- `scripts/devtrack-fleet-push.sh` no longer attempts the snapshot when it does not fit. The snapshot is a full copy of the database written to the temp directory; on a nearly full disk `VACUUM INTO` kept writing until the disk ran out and only then failed, leaving the machine with no free space for the duration of every attempt. The script now measures the free space of the temp filesystem first (`df -Pk`) and requires the database plus its WAL plus a reserve that must remain free (`DEVTRACK_SNAPSHOT_RESERVE_MB`, default 1024; 0 disables the reserve). If it does not fit, or the free space cannot be measured, nothing is copied: the log gets an `ERROR` line and the script exits 73 (`EX_CANTCREAT`), distinct from the 74 of a failed sqlite3.
 - `devtrack week` showed `?` for all dates — field name was `date` but API returns `local_date`
 
 ### Added

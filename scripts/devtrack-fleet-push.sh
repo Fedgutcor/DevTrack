@@ -65,6 +65,46 @@ SQ_PID=""
 # Y si launchd mata el script, el sqlite3 hijo no debe quedar huérfano copiando.
 trap '[ -n "$SQ_PID" ] && kill "$SQ_PID" 2>/dev/null; rm -rf -- "$SNAPDIR"' EXIT
 
+# Antes de copiar, mirar si cabe (2026-12-26). El snapshot es una copia ENTERA de la
+# base (~600 MB ese día) que vive unos segundos en el temporal. Con el disco casi
+# lleno, `VACUUM INTO` escribe hasta agotar el espacio y sólo entonces falla: mientras
+# dura el intento la máquina no tiene un byte libre, y eso lo pagan los demás programas,
+# cada media hora. La cuenta: lo que pesa la base más su -wal (cota por arriba: la copia
+# sale compactada) más una reserva que tiene que QUEDAR libre mientras la copia existe
+# (DEVTRACK_SNAPSHOT_RESERVE_MB, 1024 por defecto; 0 la apaga). Si no cabe, no se copia:
+# renglón en el log y salida 73 (EX_CANTCREAT), distinta del 74 de un sqlite3 que falló,
+# para que `launchctl list` diga cuál de las dos fue. Y si el espacio no se puede medir,
+# tampoco se copia: una guarda que no midió no deja pasar.
+RESERVE_MB="${DEVTRACK_SNAPSHOT_RESERVE_MB:-1024}"
+case "$RESERVE_MB" in
+  '' | *[!0-9]*)
+    echo "$(date -Iseconds) ERROR: DEVTRACK_SNAPSHOT_RESERVE_MB debe ser un número entero de MB y vale '$RESERVE_MB'" >> "$LOG_FILE"
+    echo "devtrack-fleet-push: DEVTRACK_SNAPSHOT_RESERVE_MB no es un número" >&2
+    exit 78  # EX_CONFIG: tampoco se arregla solo
+    ;;
+esac
+DB_BYTES="$(wc -c <"$DEVTRACK_DB")"
+WAL_BYTES=0
+if [ -f "$DEVTRACK_DB-wal" ]; then
+  WAL_BYTES="$(wc -c <"$DEVTRACK_DB-wal")"
+fi
+NEED_KB=$(((DB_BYTES + WAL_BYTES) / 1024 + 1 + RESERVE_MB * 1024))
+# `df -P` es el formato POSIX: una sola línea por sistema de archivos y la cuarta
+# columna son los bloques libres; `-k` los da en KB en macOS y en Linux.
+FREE_KB="$(df -Pk "$SNAPDIR" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+case "$FREE_KB" in
+  '' | *[!0-9]*)
+    echo "$(date -Iseconds) ERROR: no se pudo medir el espacio libre del temporal ($SNAPDIR) — no se copia la base" >> "$LOG_FILE"
+    echo "devtrack-fleet-push: no se pudo medir el espacio libre del temporal" >&2
+    exit 73  # EX_CANTCREAT
+    ;;
+esac
+if [ "$FREE_KB" -lt "$NEED_KB" ]; then
+  echo "$(date -Iseconds) ERROR: sin espacio para el snapshot: hacen falta $((NEED_KB / 1024)) MB libres en el temporal (la base más una reserva de $RESERVE_MB MB) y hay $((FREE_KB / 1024)) — no se copia la base" >> "$LOG_FILE"
+  echo "devtrack-fleet-push: sin espacio para el snapshot ($((FREE_KB / 1024)) MB libres, hacen falta $((NEED_KB / 1024)))" >&2
+  exit 73  # EX_CANTCREAT
+fi
+
 # `.timeout` NO es opcional (2026-08-10): sin el busy timeout, el snapshot falla con
 # "Error: database is locked" en cuanto DevTrack esté escribiendo — que es SIEMPRE.
 # El timer corrió durante días dejando un snapshot de CERO bytes con exit 0. El CLI no
