@@ -92,8 +92,12 @@ async def test_ninguna_consulta_del_agregado_recorre_su_tabla(base):
     conn.execute("ANALYZE")
     for sql, params in main_module._consultas_agregado(FECHA):
         plan = _plan(conn, sql, params)
-        # "SCAN tabla" sin índice = recorrer la historia completa en cada evento.
-        assert "USING" in plan and "INDEX" in plan, f"recorre la tabla: {sql}\n  plan: {plan}"
+        # SEARCH va directo a las filas del día; SCAN recorre la historia
+        # completa en cada evento. También cuenta como recorrido el
+        # "SCAN ... USING COVERING INDEX": es leer el índice entero, y es lo
+        # que sale si un índice se declara sobre la columna en vez de sobre la
+        # expresión DATE(columna) que usa la consulta.
+        assert "SEARCH" in plan and "SCAN" not in plan, f"recorre la historia: {sql}\n  plan: {plan}"
     conn.close()
 
 
