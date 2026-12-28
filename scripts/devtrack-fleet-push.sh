@@ -105,10 +105,58 @@ if [ "$FREE_KB" -lt "$NEED_KB" ]; then
   exit 73  # EX_CANTCREAT
 fi
 
-# `.timeout` NO es opcional (2026-08-10): sin el busy timeout, el snapshot falla con
-# "Error: database is locked" en cuanto DevTrack esté escribiendo — que es SIEMPRE.
-# El timer corrió durante días dejando un snapshot de CERO bytes con exit 0. El CLI no
-# hereda el busy timeout de ningún driver: hay que pedírselo.
+# Cómo se saca el snapshot (DEVTRACK_SNAPSHOT_METHOD): `pages` por defecto, `vacuum`
+# a pedido.
+#
+# `pages` (2026-12-28, backlog d0965e85): la API de respaldo de SQLite desde Python, en
+# UN solo paso (`Connection.backup` con pages=-1). Copia la base página por página en
+# el mismo orden, así que lo que no cambió entre un envío y el siguiente queda en su
+# sitio. Con `VACUUM INTO` no: reescribe la base tabla por tabla, cada una seguida de
+# sus índices, y cuando una tabla crece una página todo lo que viene después se corre.
+# Medido el 2026-12-27 en dos envíos seguidos de ~716 MiB: sólo el 59,8 % de las
+# páginas quedaba en su sitio, y una copia que retoma un archivo a medias (escribe en
+# su sitio) traía 288 MiB cada media hora. Con la API de respaldo, el 99,9 %.
+# Un solo paso es lo que la separa del `.backup` del CLI, que copia de a 100 páginas y
+# vuelve a empezar cada vez que otra conexión escribe (ver abajo): el paso único toma
+# la transacción de lectura una vez y copia todo dentro de ella; en WAL no bloquea al
+# escritor ni se reinicia. Lo fija test_snapshot_termina_con_escrituras_concurrentes.
+# La copia hereda el modo WAL de la base: se pasa a rollback para que viaje en un solo
+# archivo y quien la abra no tenga que escribir un -wal a su lado.
+#
+# El intérprete: DEVTRACK_PYTHON, o el .venv del repo junto a este script, o python3
+# del PATH; y se prueba antes de usarlo (el python3 de macOS sin las herramientas de
+# línea de órdenes es un atajo que no corre). Si no hay ninguno que sirva, el envío no
+# se pierde: sale con `VACUUM INTO` y el log lo dice.
+SNAPSHOT_METHOD="${DEVTRACK_SNAPSHOT_METHOD:-pages}"
+case "$SNAPSHOT_METHOD" in
+  pages | vacuum) ;;
+  *)
+    echo "$(date -Iseconds) ERROR: DEVTRACK_SNAPSHOT_METHOD debe ser 'pages' o 'vacuum' y vale '$SNAPSHOT_METHOD'" >> "$LOG_FILE"
+    echo "devtrack-fleet-push: DEVTRACK_SNAPSHOT_METHOD no es 'pages' ni 'vacuum'" >&2
+    exit 78  # EX_CONFIG
+    ;;
+esac
+if [ "$SNAPSHOT_METHOD" = pages ]; then
+  SNAP_PY=""
+  for cand in "${DEVTRACK_PYTHON:-}" "$(cd "$(dirname "$0")" && pwd)/../.venv/bin/python" "$(command -v python3 2>/dev/null)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c 'import sqlite3' >/dev/null 2>&1; then
+      SNAP_PY="$cand"
+      break
+    fi
+    # Un DEVTRACK_PYTHON pedido a propósito que no sirve no se reemplaza en silencio
+    # por otro intérprete: se cae a `vacuum`, que sí queda escrito en el log.
+    [ -n "${DEVTRACK_PYTHON:-}" ] && break
+  done
+  if [ -z "$SNAP_PY" ]; then
+    echo "$(date -Iseconds) warn: no hay un python que sirva para el snapshot por páginas${DEVTRACK_PYTHON:+ (DEVTRACK_PYTHON=$DEVTRACK_PYTHON)} — sale con VACUUM INTO, que corre las páginas de sitio" >> "$LOG_FILE"
+    SNAPSHOT_METHOD=vacuum
+  fi
+fi
+
+# Con `vacuum`, `.timeout` NO es opcional (2026-08-10): sin el busy timeout, el
+# snapshot falla con "Error: database is locked" en cuanto DevTrack esté escribiendo —
+# que es SIEMPRE. El timer corrió durante días dejando un snapshot de CERO bytes con
+# exit 0. El CLI no hereda el busy timeout de ningún driver: hay que pedírselo.
 #
 # `VACUUM INTO` y NO `.backup` (2026-12-20, backlog 6a2a1a09): el `.backup` del CLI
 # copia de a 100 páginas, y la API de backup online REINICIA la copia cada vez que
@@ -116,17 +164,28 @@ fi
 # copia no terminaba nunca: la Mac quedó HORAS con sqlite3 al 45-99 % de CPU, y como
 # launchd no dispara una corrida nueva mientras otra vive, el destino dejó de recibir
 # snapshots. Reproducido 2026-12-23 (195 MB en WAL, un escritor cada 5 ms): `.backup`
-# sin terminar a los 60 s, `VACUUM INTO` en <1 s con integrity_check ok. Sin escritor
-# `.backup` tardaba 0 s — por eso las corridas viejas "andaban". `VACUUM INTO` es UNA
-# transacción de lectura: en WAL no bloquea al escritor ni se reinicia, y además sale
-# compactada y en modo rollback, sin -wal que viaje aparte. Lo fija
-# tests/test_fleet_push.py.
+# sin terminar a los 60 s, `VACUUM INTO` en <1 s con integrity_check ok. `VACUUM INTO`
+# es UNA transacción de lectura: en WAL no bloquea al escritor ni se reinicia, y sale
+# en modo rollback, sin -wal que viaje aparte. Lo fija tests/test_fleet_push.py.
 #
-# Y con tope (DEVTRACK_SNAPSHOT_TIMEOUT, 600 s por defecto): pase lo que pase, un
-# snapshot no vuelve a ocupar la máquina por horas. macOS no trae `timeout(1)`, de ahí
-# el vigilante en bash: sondea cada segundo, así que no deja procesos colgando.
+# Y con tope (DEVTRACK_SNAPSHOT_TIMEOUT, 600 s por defecto), cualquiera sea el método:
+# pase lo que pase, un snapshot no vuelve a ocupar la máquina por horas. macOS no trae
+# `timeout(1)`, de ahí el vigilante en bash: sondea cada segundo, así que no deja
+# procesos colgando.
 SNAPSHOT_TIMEOUT="${DEVTRACK_SNAPSHOT_TIMEOUT:-600}"
-sqlite3 -cmd ".timeout 30000" "$DEVTRACK_DB" "VACUUM INTO '$SNAPSHOT'" 2>>"$LOG_FILE" &
+if [ "$SNAPSHOT_METHOD" = pages ]; then
+  "$SNAP_PY" -c '
+import sqlite3, sys
+origen = sqlite3.connect(sys.argv[1], timeout=30)
+destino = sqlite3.connect(sys.argv[2])
+origen.backup(destino)  # pages=-1: un solo paso, una sola transacción de lectura
+destino.execute("pragma journal_mode=delete")
+destino.close()
+origen.close()
+' "$DEVTRACK_DB" "$SNAPSHOT" 2>>"$LOG_FILE" &
+else
+  sqlite3 -cmd ".timeout 30000" "$DEVTRACK_DB" "VACUUM INTO '$SNAPSHOT'" 2>>"$LOG_FILE" &
+fi
 SQ_PID=$!
 (
   i=0
@@ -148,8 +207,8 @@ if [ "$SQ_RC" -ne 0 ]; then
   if [ "$SQ_RC" -eq 143 ]; then
     echo "$(date -Iseconds) ERROR: el snapshot superó el tope de ${SNAPSHOT_TIMEOUT}s y se cortó" >> "$LOG_FILE"
   fi
-  echo "$(date -Iseconds) ERROR: no se pudo generar el snapshot consistente (sqlite3 rc=$SQ_RC)" >> "$LOG_FILE"
-  echo "devtrack-fleet-push: el snapshot con sqlite3 falló (rc=$SQ_RC)" >&2
+  echo "$(date -Iseconds) ERROR: no se pudo generar el snapshot consistente ($SNAPSHOT_METHOD, rc=$SQ_RC)" >> "$LOG_FILE"
+  echo "devtrack-fleet-push: el snapshot ($SNAPSHOT_METHOD) falló (rc=$SQ_RC)" >&2
   exit 74  # EX_IOERR: problema local, no transitorio de red
 fi
 
