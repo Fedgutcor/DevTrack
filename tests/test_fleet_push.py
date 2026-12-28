@@ -73,6 +73,9 @@ def _entorno(tmp_path: Path) -> tuple[dict, Path, Path]:
         # por defecto (1 GiB libre además de la copia) las haría depender del disco
         # de la máquina donde corren; la guarda tiene sus pruebas más abajo.
         DEVTRACK_SNAPSHOT_RESERVE_MB="0",
+        # El snapshot por páginas lo saca Python; las pruebas fijan el intérprete
+        # que las corre para no depender de qué python3 haya en el PATH.
+        DEVTRACK_PYTHON=sys.executable,
     )
     return env, datos / "devtrack.sqlite3", recibido
 
@@ -101,19 +104,25 @@ def test_snapshot_termina_con_escrituras_concurrentes(tmp_path):
     assert list(Path(env["TMPDIR"]).iterdir()) == []
 
 
-def test_snapshot_colgado_se_corta_con_tope(tmp_path):
+@pytest.mark.parametrize("metodo", ["pages", "vacuum"])
+def test_snapshot_colgado_se_corta_con_tope(tmp_path, metodo):
     """Si el snapshot se cuelga por cualquier causa, el tope lo corta: nunca horas."""
     env, db, _ = _entorno(tmp_path)
     _base(db, 10)
-    # sqlite3 falso que no termina nunca: simula el cuelgue sea cual sea la causa, y
-    # deja un -journal al lado del snapshot como el que quedó en la Mac el 2026-12-20.
-    falso = Path(env["PATH"].split(":")[0]) / "sqlite3"
+    env["DEVTRACK_SNAPSHOT_METHOD"] = metodo
+    # Copiador falso (python o sqlite3, según el método) que no termina nunca: simula
+    # el cuelgue sea cual sea la causa, y deja un -journal al lado del snapshot como
+    # el que quedó en la Mac el 2026-12-20.
+    falso = Path(env["PATH"].split(":")[0]) / ("python-colgado" if metodo == "pages" else "sqlite3")
     falso.write_text(
-        '#!/bin/sh\nfor d in "$TMPDIR"/devtrack-snapshot.*; do\n'
+        # La sonda del intérprete (`-c 'import sqlite3'`) responde; la copia se cuelga.
+        '#!/bin/sh\n[ "$2" = "import sqlite3" ] && exit 0\n'
+        'for d in "$TMPDIR"/devtrack-snapshot.*; do\n'
         '  : > "$d/devtrack.sqlite3-journal"\ndone\n'
         "exec sleep 300\n"
     )
     falso.chmod(0o755)
+    env["DEVTRACK_PYTHON"] = str(falso)
     env["DEVTRACK_SNAPSHOT_TIMEOUT"] = "2"
     t0 = time.monotonic()
     r = subprocess.run(
@@ -138,6 +147,7 @@ def test_snapshot_sale_a_una_ruta_que_todavia_no_existe(tmp_path):
     """
     env, db, recibido = _entorno(tmp_path)
     _base(db, 50)
+    env["DEVTRACK_SNAPSHOT_METHOD"] = "vacuum"
     real = shutil.which("sqlite3")
     estricto = Path(env["PATH"].split(":")[0]) / "sqlite3"
     estricto.write_text(
@@ -186,12 +196,15 @@ def _df_con(env: dict, libres_kb: int) -> None:
 
 
 def _sqlite3_que_avisa(env: dict, tmp_path: Path) -> Path:
-    """sqlite3 que deja constancia de que lo llamaron y le pasa la orden al de verdad."""
+    """Copiadores (sqlite3 y python) que dejan constancia de que los llamaron y le
+    pasan la orden al de verdad: la guarda tiene que frenar antes de cualquiera."""
     marca = tmp_path / "sqlite3-llamado"
-    real = shutil.which("sqlite3")
-    falso = Path(env["PATH"].split(":")[0]) / "sqlite3"
-    falso.write_text(f'#!/bin/sh\n: > "{marca}"\nexec "{real}" "$@"\n')
-    falso.chmod(0o755)
+    bin_ = Path(env["PATH"].split(":")[0])
+    for nombre, real in (("sqlite3", shutil.which("sqlite3")), ("python-que-avisa", sys.executable)):
+        falso = bin_ / nombre
+        falso.write_text(f'#!/bin/sh\n: > "{marca}"\nexec "{real}" "$@"\n')
+        falso.chmod(0o755)
+    env["DEVTRACK_PYTHON"] = str(bin_ / "python-que-avisa")
     return marca
 
 
@@ -289,3 +302,95 @@ def test_reserva_mal_escrita_es_un_error_de_configuracion(tmp_path):
     assert not marca.exists() and not recibido.exists()
     assert "DEVTRACK_SNAPSHOT_RESERVE_MB" in _log(env)
 
+
+
+# ── Las páginas que no cambiaron se quedan en su sitio (backlog d0965e85) ─────
+#
+# Medido el 2026-12-27 sobre dos envíos seguidos de ~716 MiB: con `VACUUM INTO` sólo
+# el 59,8 % de las páginas quedaba en su sitio. `VACUUM INTO` reescribe la base tabla
+# por tabla, cada una seguida de sus índices: cuando una crece una página, todo lo
+# que viene después se corre, y quien copia la instantánea retomando un archivo a
+# medias (que escribe en su sitio) trae cientos de MiB cada media hora. La API de
+# respaldo copia página por página en el mismo orden que la base: lo que no cambió
+# queda donde estaba.
+
+
+def _base_con_indices(path: Path) -> None:
+    """Dos tablas con un índice cada una, como la disposición real (eventos, deltas)."""
+    c = sqlite3.connect(path)
+    c.execute("pragma journal_mode=wal")
+    c.execute("create table e(id integer primary key, t text)")
+    c.execute("create index e_t on e(t)")
+    c.execute("create table d(id integer primary key, n integer, t text)")
+    c.execute("create index d_n on d(n)")
+    c.executemany("insert into e(t) values(?)", ((f"{i:08d}" * 20,) for i in range(20_000)))
+    c.executemany("insert into d(n, t) values(?, ?)", ((i, "y" * 300) for i in range(20_000)))
+    c.commit()
+    c.close()
+
+
+def _paginas(path: Path) -> list[bytes]:
+    datos = path.read_bytes()
+    return [datos[i : i + 4096] for i in range(0, len(datos), 4096)]
+
+
+def test_dos_snapshots_seguidos_conservan_las_paginas_en_su_sitio(tmp_path):
+    env, db, recibido = _entorno(tmp_path)
+    _base_con_indices(db)
+    r = _correr(env)
+    assert r.returncode == 0, r.stderr
+    antes = _paginas(recibido)
+    # Entre un envío y el siguiente la base crece al final de las dos tablas: es lo
+    # que hace DevTrack (eventos nuevos y sus deltas).
+    c = sqlite3.connect(db)
+    c.executemany("insert into e(t) values(?)", (("w" * 160,) for _ in range(300)))
+    c.executemany("insert into d(n, t) values(?, ?)", ((10**6 + i, "z" * 300) for i in range(300)))
+    c.commit()
+    c.close()
+    r = _correr(env)
+    assert r.returncode == 0, r.stderr
+    despues = _paginas(recibido)
+    en_su_sitio = sum(1 for a, b in zip(antes, despues) if a == b)
+    assert en_su_sitio / len(despues) > 0.95, (
+        f"sólo {en_su_sitio} de {len(despues)} páginas siguen en su sitio"
+    )
+
+
+def test_el_snapshot_por_paginas_viaja_sin_wal(tmp_path):
+    """La copia por páginas hereda el modo WAL de la base; si viajara así, quien la
+    abra necesitaría escribir un -wal y un -shm a su lado. Sale en modo rollback,
+    como salía la de `VACUUM INTO`, y entera."""
+    env, db, recibido = _entorno(tmp_path)
+    _base(db, 500)
+    r = _correr(env)
+    assert r.returncode == 0, r.stderr
+    assert recibido.read_bytes()[18:20] == b"\x01\x01"  # versión de escritura/lectura: rollback
+    c = sqlite3.connect(f"file:{recibido}?mode=ro", uri=True)
+    assert c.execute("pragma integrity_check").fetchone()[0] == "ok"
+    assert c.execute("select count(*) from e").fetchone()[0] == 500
+    c.close()
+
+
+def test_sin_python_el_snapshot_cae_a_vacuum_into_y_lo_dice(tmp_path):
+    """Si no hay intérprete, el envío no se pierde: sale con `VACUUM INTO` (que corre
+    las páginas) y el log lo deja escrito, para que el rodeo no quede en silencio."""
+    env, db, recibido = _entorno(tmp_path)
+    _base(db, 50)
+    env["DEVTRACK_PYTHON"] = str(tmp_path / "no-existe" / "python3")
+    r = _correr(env)
+    assert r.returncode == 0, r.stderr
+    c = sqlite3.connect(f"file:{recibido}?mode=ro", uri=True)
+    assert c.execute("select count(*) from e").fetchone()[0] == 50
+    c.close()
+    log = _log(env)
+    assert "VACUUM INTO" in log and "python" in log.lower()
+
+
+def test_metodo_de_snapshot_mal_escrito_es_un_error_de_configuracion(tmp_path):
+    env, db, recibido = _entorno(tmp_path)
+    _base(db, 50)
+    env["DEVTRACK_SNAPSHOT_METHOD"] = "rapido"
+    r = _correr(env)
+    assert r.returncode == 78, (r.returncode, r.stderr)
+    assert not recibido.exists()
+    assert "DEVTRACK_SNAPSHOT_METHOD" in _log(env)
